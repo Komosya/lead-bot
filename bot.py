@@ -3,6 +3,8 @@ import telebot
 from dotenv import load_dotenv
 import requests
 import sqlite3
+import threading
+import time
 
 load_dotenv()
 bot = telebot.TeleBot(os.getenv("BOT_TOKEN"))
@@ -26,9 +28,16 @@ def init_db():
             budget_raw TEXT,
             deadline TEXT,
             status TEXT NOT NULL DEFAULT 'in_progress',
-            created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT,
+            reminded INTEGER NOT NULL DEFAULT 0
         )
     """)
+    columns = [row[1] for row in conn.execute("PRAGMA table_info(leads)")]
+    if "updated_at" not in columns:
+        conn.execute("ALTER TABLE leads ADD COLUMN updated_at TEXT")
+    if "reminded" not in columns:
+        conn.execute("ALTER TABLE leads ADD COLUMN reminded INTEGER NOT NULL DEFAULT 0")
     conn.commit()
     conn.close()
 
@@ -44,12 +53,12 @@ def save_answer(chat_id, field, value):
         ).fetchone()
         if row is None:
             conn.execute(
-                f"INSERT INTO leads (chat_id, {field}) VALUES (?, ?)",
+                f"INSERT INTO leads (chat_id, {field}, updated_at) VALUES (?, ?, datetime('now'))",
                 (chat_id, value),
             )
         else:
             conn.execute(
-                f"UPDATE leads SET {field} = ? WHERE id = ?",
+                f"UPDATE leads SET {field} = ?, updated_at = datetime('now') WHERE id = ?",
                 (value, row[0]),
             )
         conn.commit()
@@ -83,6 +92,50 @@ def reset_draft(chat_id):
         conn.close()
     except sqlite3.Error as e:
         print(f"Ошибка базы: {e}")
+
+
+REMINDER_MINUTES = 60
+CHECK_SECONDS = 600
+NEXT_QUESTIONS = {
+    "budget_raw": "4/5. Какой бюджет? Можно в сумах или долларах. Если пока не знаете, так и напишите.",
+    "deadline": "5/5. Когда нужно запустить?",
+}
+
+ABANDONED_SQL = """
+    SELECT id, chat_id, budget_raw
+    FROM leads
+    WHERE status = 'in_progress'
+      AND reminded = 0
+      AND need IS NOT NULL AND need != ''
+      AND deadline IS NULL
+      AND updated_at < datetime('now', ?)
+"""
+
+
+def send_reminders():
+    conn = sqlite3.connect(DB_PATH)
+    rows = conn.execute(ABANDONED_SQL, (f"-{REMINDER_MINUTES} minutes",)).fetchall()
+    for lead_id, chat_id, budget_raw in rows:
+        conn.execute("UPDATE leads SET reminded = 1 WHERE id = ?", (lead_id,))
+        conn.commit()
+        if budget_raw is None:
+            question = NEXT_QUESTIONS["budget_raw"]
+        else:
+            question = NEXT_QUESTIONS["deadline"]
+        try:
+            bot.send_message(chat_id, f"Вы не закончили заявку, давайте продолжим.\n\n{question}")
+        except Exception as e:
+            print(f"Не удалось напомнить {chat_id}: {e}")
+    conn.close()
+
+
+def reminder_loop():
+    while True:
+        try:
+            send_reminders()
+        except sqlite3.Error as e:
+            print(f"Ошибка базы в напоминаниях: {e}")
+        time.sleep(CHECK_SECONDS)
 
 
 @bot.message_handler(commands=["start"])
@@ -189,4 +242,5 @@ def get_deadline(message):
         )
 
 init_db()
+threading.Thread(target=reminder_loop, daemon=True).start()
 bot.infinity_polling()
